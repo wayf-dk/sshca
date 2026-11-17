@@ -89,26 +89,26 @@ type (
 	}
 
 	Conf struct {
-		ServiceName, RelayingParty string
-		HostCertificatePrincipals  []string
-		WWW                        embed.FS
-		Template, HTMLTemplate     string
-		Verification_uri_template  string
-		SSOTTL, RendevouzTTL       string
-		SshPort                    string
-		SshListenOn                string
-		WebListenOn                string
-		UseRevProxy                bool
-		CaConfigs                  map[string]CaConfig
-		Cryptokilib                string
-		Slot                       string
-		NoOfSessions               int
+		ServiceName, RelayingParty          string
+		HostCertificatePrincipals, SSOHosts []string
+		WWW                                 embed.FS
+		Template, HTMLTemplate              string
+		Verification_uri_template           string
+		SSOTTL, RendevouzTTL                string
+		SshPort                             string
+		SshListenOn                         string
+		WebListenOn                         string
+		UseRevProxy                         bool
+		CaConfigs                           map[string]CaConfig
+		Cryptokilib                         string
+		Slot                                string
+		NoOfSessions                        int
 	}
 
 	Resource struct {
-		Resource, Uid string
+		Resource, Uid               string
 		DisplayName, SSHCmdTemplate string
-		PosixPrincipal bool
+		PosixPrincipal              bool
 	}
 
 	ResourceMap map[string]Resource
@@ -187,6 +187,8 @@ var (
 	ssoTTL, rendevouzTTL    time.Duration
 	ErrNoValidResourceFound = errors.New("You don't have permission for the requested Resource")
 	hostCertTTL, _          = time.ParseDuration("72h")
+	proxyHeaderRe           = regexp.MustCompile(`^PROXY TCP4 ((\d{1,3}\.?){4}) ((\d{1,3}\.?){4}) (\d+) (\d+)`)
+	errNoPrincipal          = errors.New("no principal in claims")
 	PublicKey               string
 	Signer                  ssh.Signer
 	xtralog                 *syslog.Writer
@@ -214,32 +216,32 @@ func Sshca(commit string) {
 	}
 	fmt.Printf("ssh frontendport: %s on host: %s\n", Config.SshPort, hostName)
 	prepareCAs()
-	Wg.Go(func() { Sshserver(Config.SshListenOn) })
-
 	http.HandleFunc("/favicon.ico", faviconHandler)
 	http.Handle("/", appHandler(sshcaRouter))
+
 	Wg.Go(func () {
-	if Config.UseRevProxy {
-		fmt.Println("Listening on port: " + Config.WebListenOn)
-		err := http.ListenAndServe(Config.WebListenOn, nil)
-		fmt.Println("err: ", err)
-	} else {
-		cert, _ := tls.X509KeyPair(Secrets.ServerCert, Secrets.ServerKey)
-		s := &http.Server{
-			Addr: Config.WebListenOn,
-			TLSConfig: &tls.Config{
-				Certificates: []tls.Certificate{cert},
-			},
-		}
-		s.SetKeepAlivesEnabled(false)
-		err := s.ListenAndServeTLS("", "")
-		if err != nil {
-			log.Printf("main(): %s\n", err)
-		} else {
-			log.Println("sshca stopped gracefully")
-		}
-	}
+        fmt.Println("Listening on port: " + Config.WebListenOn)
+        if Config.UseRevProxy {
+            err := http.ListenAndServe(Config.WebListenOn, nil)
+            fmt.Println("err: ", err)
+        } else {
+            cert, _ := tls.X509KeyPair(Secrets.ServerCert, Secrets.ServerKey)
+            s := &http.Server{
+                Addr: Config.WebListenOn,
+                TLSConfig: &tls.Config{
+                    Certificates: []tls.Certificate{cert},
+                },
+            }
+            s.SetKeepAlivesEnabled(false)
+            err := s.ListenAndServeTLS("", "")
+            if err != nil {
+                log.Printf("main(): %s\n", err)
+            } else {
+                log.Println("sshca stopped gracefully")
+            }
+        }
 	})
+	Wg.Go(func() { Sshserver(Config.SshListenOn) })
 }
 
 func faviconHandler(w http.ResponseWriter, r *http.Request) {
@@ -321,6 +323,7 @@ func prepareCAs() {
 		if v.SSOHost != "" { // neeeded here because we need to look up by host even if the initialization fails
 			Config.CaConfigs[v.SSOHost] = v
 			Config.HostCertificatePrincipals = append(Config.HostCertificatePrincipals, v.SSOHost)
+			Config.SSOHosts = append(Config.SSOHosts, v.SSOHost)
 		}
 		if v.HTMLTemplate == "" {
 			v.HTMLTemplate = Config.HTMLTemplate
@@ -373,9 +376,9 @@ func prepareCAs() {
 			pubkey, _, _, _, _ := ssh.ParseAuthorizedKey([]byte(v.PublicKey))
 			privkeyLabel := base64.RawURLEncoding.EncodeToString(pubkey.(ssh.CryptoPublicKey).CryptoPublicKey().(ed25519.PublicKey)[:])
 			fmt.Println("Find Private key for", v.Name)
-			priv, ok := findPrivatekey(privkeyLabel)
-			if !ok {
-				fmt.Println("Failed ...")
+			priv, err := findPrivatekey(privkeyLabel)
+			if err != nil  {
+				fmt.Println(err)
 				continue
 			}
 			v.Signer = hsmSigner{
@@ -480,17 +483,26 @@ func acsHandler(w http.ResponseWriter, r *http.Request, ca CaConfig) (err error)
 }
 
 func getUserInfo(token string, ca CaConfig) (claims Claims, resources []Resource, err error) {
-	data := url.Values{}
-	data.Set("token", token)
-	data.Set("client_id", ca.OAuth2Config.ClientID)
-	data.Set("client_secret", ca.OAuth2Config.ClientSecret)
-
-	request, _ := http.NewRequest("POST", ca.IntroSpectEndpoint, strings.NewReader(data.Encode()))
+	var request *http.Request
 	if ca.UserInfoEndpoint != "" {
-		request, _ = http.NewRequest("POST", ca.UserInfoEndpoint, strings.NewReader(data.Encode()))
+		// Userinfo only needs the bearer token - no client credentials.
+		request, err = http.NewRequest("GET", ca.UserInfoEndpoint, nil)
+		if err != nil {
+			return
+		}
 		request.Header.Add("Authorization", "Bearer "+token)
+	} else {
+		// Introspection is unchanged: credentials in the form body, as before.
+		data := url.Values{}
+		data.Set("token", token)
+		data.Set("client_id", ca.OAuth2Config.ClientID)
+		data.Set("client_secret", ca.OAuth2Config.ClientSecret)
+		request, err = http.NewRequest("POST", ca.IntroSpectEndpoint, strings.NewReader(data.Encode()))
+		if err != nil {
+			return
+		}
+		request.Header.Add("Content-Type", "application/x-www-form-urlencoded")
 	}
-	request.Header.Add("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return
@@ -797,11 +809,11 @@ func Sshserver(address string) {
 			return permissions, nil
 		},
 	}
-	hostSigner, err := newHostSigner(Config.CaConfigs["transport"].Signer, Config.ServiceName, Config.HostCertificatePrincipals)
-	if err != nil {
-		log.Fatal("failed to create hostSigner: ", err)
-	}
-	sshConfig.AddHostKey(hostSigner)
+//	hostSigner, err := newHostSigner(Config.CaConfigs["transport"].Signer, Config.ServiceName, Config.HostCertificatePrincipals)
+//	if err != nil {
+//		log.Fatal("failed to create hostSigner: ", err)
+//	}
+//	sshConfig.AddHostKey(hostSigner)
 	sshConfig.AddHostKey(Config.CaConfigs["transport"].Signer)
 
 	// Once a ServerConfig has been configured, connections can be
@@ -823,6 +835,14 @@ func Sshserver(address string) {
 }
 
 func handleSSHConnection(nConn net.Conn, sshConfig *ssh.ServerConfig) {
+	// A panic in this goroutine would otherwise take down the whole service,
+	// since nothing upstream recovers (unlike net/http handlers).
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic in ssh connection from %s: %v", nConn.RemoteAddr(), r)
+			nConn.Close()
+		}
+	}()
 	srcAddr := ""
 	nBuff := newBufferedConn(nConn)
 	// See if we got at haproxy header "PROXY TCP4 255.255.255.255 255.255.255.255 65535 65535\r\n"
@@ -843,8 +863,7 @@ func handleSSHConnection(nConn net.Conn, sshConfig *ssh.ServerConfig) {
 			}
 			i++
 		}
-		re := regexp.MustCompile(`^PROXY TCP4 ((\d{1,3}\.?){4}) ((\d{1,3}\.?){4}) (\d+) (\d+)`)
-		matched := re.FindAllSubmatch(proxyheader, -1)
+		matched := proxyHeaderRe.FindAllSubmatch(proxyheader, -1)
 		if len(matched) > 0 {
 			srcAddr = string(matched[0][1])
 		}
@@ -866,6 +885,11 @@ func handleSSHConnection(nConn net.Conn, sshConfig *ssh.ServerConfig) {
 	go ssh.DiscardRequests(reqs)
 
 	for newChannel := range chans {
+//		if newChannel.ChannelType() == "direct-tcpip" {
+//			DirectTCPIPHandler(conn, newChannel)
+//			return
+//		}
+
 		if newChannel.ChannelType() != "session" {
 			newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
 			return
@@ -885,8 +909,8 @@ func handleSSHConnection(nConn net.Conn, sshConfig *ssh.ServerConfig) {
 				ca := f1.String("ca", "", "")
 				idp := f1.String("idp", "", "")
 				pw := f1.String("pw", "", "")
-				flag.CommandLine.SetOutput(channel)
-				f1.Usage = flag.PrintDefaults
+				f1.SetOutput(channel.Stderr())
+				f1.Usage = f1.PrintDefaults
 				if err := f1.Parse(args[1:]); err != nil {
 					sshExit(channel, err.Error(), 1)
 					return
@@ -926,10 +950,11 @@ func handleSSHConnection(nConn net.Conn, sshConfig *ssh.ServerConfig) {
 					}
 				default:
 					sshExit(channel, "service unavailable", 69)
+					return
 				}
 				ci, ok := claimsStore.wait(token, principal)
 				if ok && user != "" && ci.cert == nil {
-				    caRec := Config.CaConfigs[ci.ca]
+					caRec := Config.CaConfigs[ci.ca]
 					if resourceIndex >= 0 && len(ci.resources) > 0 {
 						if resourceIndex >= len(ci.resources) {
 							sshExit(channel, "", 77)
@@ -947,19 +972,19 @@ func handleSSHConnection(nConn net.Conn, sshConfig *ssh.ServerConfig) {
 						xtralog.Info(certForLog(cert, caRec, "ssh", srcAddr, ci.w, ci.i, time.Since(ci.st)))
 						sshcmds := []string{}
 						for _, resource := range ci.resources {
-						r := strings.NewReplacer("$CA", ci.ca, "$PORT", "22", "$RESOURCE", resource.Resource, "$UID",  resource.Uid)
-						sshcmd := caRec.Resources[resource.Resource].SSHCmdTemplate
-						if sshcmd == "" {
-						    sshcmd = caRec.SSHCmdTemplate
-						}
+							r := strings.NewReplacer("$CA", ci.ca, "$PORT", "22", "$RESOURCE", resource.Resource, "$UID", resource.Uid)
+							sshcmd := caRec.Resources[resource.Resource].SSHCmdTemplate
+							if sshcmd == "" {
+								sshcmd = caRec.SSHCmdTemplate
+							}
 							sshcmds = append(sshcmds, r.Replace(sshcmd))
 						}
 						msg := fmt.Sprintf("Your %s certificate for SSH access has been successfully generated.\nThe certificate is valid for %s.\n", caRec.Name, caRec.CAParams.Ttl)
 						if len(ci.resources) > 0 {
 							msg += fmt.Sprintf("You can use the command(s) below to connect:\n%s\n", strings.Join(sshcmds, "\n"))
-    		        	}
-   		        		sshExit(channel, msg, 0)
-				        return
+						}
+						sshExit(channel, msg, 0)
+						return
 					}
 				}
 				sshExit(channel, "Incorrect token, see https://docs.my-eurohpc.eu/aai/ssh/ for full documentation on the EFP SSH CA", 69)
@@ -987,7 +1012,7 @@ func newHostSigner(signer ssh.Signer, keyId string, principals []string) (hostSi
 		CertType:        ssh.HostCert,
 		Key:             signer.PublicKey(),
 		KeyId:           keyId,
-		ValidPrincipals: []string{}, //principals,
+		ValidPrincipals: principals, // empty list = valid for ANY host name
 		ValidAfter:      uint64(now - 60),
 		ValidBefore:     uint64(now) + uint64(hostCertTTL.Seconds()),
 	}
@@ -1049,6 +1074,13 @@ func newCertificate(ca CaConfig, pubkey ssh.PublicKey, ci certInfo) (cert *ssh.C
 	for _, res := range ci.resources {
 		resources = append(resources, res.Resource)
 	}
+	if len(ci.claims["principal"]) == 0 {
+		return nil, errNoPrincipal
+	}
+	validPrincipals, err := usernameFromPrincipal(ca, ci)
+	if err != nil {
+		return nil, err
+	}
 	params := ca.CAParams
 	if len(ci.resources) > 0 {
 		res, _ := json.Marshal(resources)
@@ -1063,7 +1095,7 @@ func newCertificate(ca CaConfig, pubkey ssh.PublicKey, ci certInfo) (cert *ssh.C
 		Key:             pubkey,
 		Permissions:     params.Permissions,
 		KeyId:           ci.claims["principal"][0],
-		ValidPrincipals: usernameFromPrincipal(ca, ci),
+		ValidPrincipals: validPrincipals,
 		ValidAfter:      uint64(now.Add(time.Second * -60).Unix()),
 		ValidBefore:     uint64(now.Add(params.Ttl).Unix()),
 	}
@@ -1071,18 +1103,24 @@ func newCertificate(ca CaConfig, pubkey ssh.PublicKey, ci certInfo) (cert *ssh.C
 	return
 }
 
-func usernameFromPrincipal(ca CaConfig, ci certInfo) (usernames []string) {
-    principal := ci.claims["principal"][0]
-    usernames = []string{principal}
+func usernameFromPrincipal(ca CaConfig, ci certInfo) (usernames []string, err error) {
+	if len(ci.claims["principal"]) == 0 {
+		return nil, errNoPrincipal
+	}
+	principal := ci.claims["principal"][0]
+	usernames = []string{principal}
 	if ca.HashedPrincipal {
 		hashed := sha256.Sum256([]byte(principal))
 		usernames = append(usernames, strings.TrimLeft(base64.RawURLEncoding.EncodeToString(hashed[:24]), "-")) // - (dash) not allowed as 1st character
 	}
 	if ca.MyAccessID {
+		if len(principal) < 36 {
+			return nil, fmt.Errorf("principal too short for MyAccessID mapping: %q", principal)
+		}
 		usernames = append(usernames, strings.ReplaceAll(principal[:36], "-", ""))
 	}
-	if ca.Resources != nil && ca.Resources[ci.resources[0].Resource].PosixPrincipal {
-        usernames = append(usernames, ci.resources[0].Uid)
+	if ca.Resources != nil && len(ci.resources) > 0 && ca.Resources[ci.resources[0].Resource].PosixPrincipal {
+		usernames = append(usernames, ci.resources[0].Uid)
 	}
 	return
 }
@@ -1245,15 +1283,22 @@ func (rv *rendezvous) wait(token string, cond int) (ci certInfo, ok bool) {
 
 func (rv *rendezvous) getFeedbackToken(token string) (feedbacktoken string) {
 	feedbacktoken = rand.Text()
-	rv.info.Store(feedbacktoken, token)
+	// Stored as feedbackToken (not a bare string) so cleanUp can expire it.
+	rv.info.Store(feedbacktoken, feedbackToken{token: token, eol: time.Now().Add(rv.ttl)})
 	return
 }
 
 func (rv *rendezvous) getTokenFromFeedbacktoken(feedbacktoken string) (token string) {
-	if tmp, ok := rv.info.Load(feedbacktoken); ok {
-		token = tmp.(string)
+	tmp, ok := rv.info.Load(feedbacktoken)
+	if !ok {
+		return
 	}
-	return
+	ft, ok := tmp.(feedbackToken)
+	if !ok || ft.eol.Before(time.Now()) {
+		rv.info.Delete(feedbacktoken)
+		return ""
+	}
+	return ft.token
 }
 
 // ssh-agent

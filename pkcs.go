@@ -70,44 +70,49 @@ func InitPKCS11(pin string) {
 		sessions <- session
 	}
 	fmt.Println("pkcs11.end of init")
-
 }
 
-func findPrivatekey(label string) (pkcs11.ObjectHandle, bool) {
+func findPrivatekey(label string) (pkcs11.ObjectHandle, error) {
 	if len(sessions) == 0 {
-		log.Println("no HSM sessions available - HSM keys can't be used")
-		return 0, false
+		return 0, fmt.Errorf("no HSM sessions available - HSM keys can't be used")
 	}
 	session := <-sessions
 	defer func() { sessions <- session }()
 	template := []*pkcs11.Attribute{pkcs11.NewAttribute(pkcs11.CKA_LABEL, label), pkcs11.NewAttribute(pkcs11.CKA_CLASS, pkcs11.CKO_PRIVATE_KEY)}
 	if err := p.FindObjectsInit(session, template); err != nil {
-		log.Panicf("FindObjectsInit failed: %s", err.Error())
+		return 0, err
 	}
-	objs, b, err := p.FindObjects(session, 2)
+	objs, _, err := p.FindObjects(session, 2)
 	if err != nil {
-		log.Panicf("FindObjects faild: %s %v", err.Error(), b)
+		return 0, err
 	}
 	if err = p.FindObjectsFinal(session); err != nil {
-		log.Panicf("indObjectsFinal failed: %s", err.Error())
+		return 0, err
 	}
 	if len(objs) != 1 {
-		log.Panicf("did not find one (and only one) key with label '%s'", label)
+		return 0, fmt.Errorf("did not find one (and only one) key with label '%s'", label)
 	}
-	return objs[0], true
+	return objs[0], nil
 }
 
 func (signer hsmSigner) Sign(rand io.Reader, digest []byte) (signature *ssh.Signature, err error) {
 	session := <-sessions
 	defer func() { sessions <- session }()
 	format := signer.PublicKey().Type()
-	err = p.SignInit(session, []*pkcs11.Mechanism{pkcs11.NewMechanism(pkcs11MechMap[format], nil)}, signer.priv)
-	if err != nil {
-		log.Fatalf("failed to signinit: %s\n", err)
+	mech, ok := pkcs11MechMap[format]
+	if !ok {
+		return nil, fmt.Errorf("hsm: unsupported key type %s", format)
+	}
+	// Return errors rather than log.Fatal: one transient HSM failure should
+	// fail one signing request, not the whole service.
+	if err = p.SignInit(session, []*pkcs11.Mechanism{pkcs11.NewMechanism(mech, nil)}, signer.priv); err != nil {
+		log.Printf("hsm: SignInit failed: %s", err)
+		return nil, fmt.Errorf("hsm: SignInit: %w", err)
 	}
 	sig, err := p.Sign(session, digest)
 	if err != nil {
-		log.Fatalf("failed to sign: %s\n", err)
+		log.Printf("hsm: Sign failed: %s", err)
+		return nil, fmt.Errorf("hsm: Sign: %w", err)
 	}
 	return &ssh.Signature{
 		Format: format,
