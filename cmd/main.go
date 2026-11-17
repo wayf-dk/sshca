@@ -2,8 +2,10 @@ package main
 
 import (
 	_ "embed"
-	"github.com/wayf-dk/sshca"
 	"os"
+	"time"
+
+	"github.com/wayf-dk/sshca"
 )
 
 var (
@@ -32,7 +34,7 @@ func main() {
 				Signer:    signer,
 				PublicKey: publicKey,
 				CAParams: sshca.CAParams{
-					Ttl: 500,
+					Ttl: 300 * time.Second,
 				},
 			},
 			"transport": {
@@ -40,7 +42,7 @@ func main() {
 			},
 		},
 	}
-    hostName, _ := os.Hostname()
+	hostName, _ := os.Hostname()
 	sshca.Host2PortRec = map[string]string{hostName: "2221"}
 	sshca.Sshca("demo")
 	sshca.Wg.Wait()
