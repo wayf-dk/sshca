@@ -1139,6 +1139,7 @@ func certForLog(cert *ssh.Certificate, ca CaConfig, method, srcAddr string, w, i
 		ValidBefore     uint64
 		CriticalOptions map[string]string
 		Extensions      map[string]string
+		FingerPrint     string
 	}
 
 	cert2 := sshCert{
@@ -1156,6 +1157,7 @@ func certForLog(cert *ssh.Certificate, ca CaConfig, method, srcAddr string, w, i
 		ValidBefore:     cert.ValidBefore,
 		CriticalOptions: cert.Permissions.CriticalOptions,
 		Extensions:      cert.Permissions.Extensions,
+		FingerPrint:     ssh.FingerprintSHA256(cert.Key),
 	}
 	tmp, _ := json.Marshal(cert2)
 	return string(tmp)
